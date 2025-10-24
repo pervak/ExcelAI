@@ -1,35 +1,65 @@
+' ============================================================================
+' ExcelAI with Amazon Bedrock Integration
+' ============================================================================
+' This VBA code integrates Amazon Bedrock's Converse API with Excel
+' Uses AWS Signature Version 4 for authentication
+' ============================================================================
+
+' Main function to ask AI via Amazon Bedrock
 Function AskAI(prompt As String, Optional max_words As Long = 0) As String
 
     Dim httpRequest As Object
     Dim apiResponse As String
     Dim apiUrl As String
-    Dim apiKey As String
+    Dim region As String
+    Dim modelId As String
+    Dim awsAccessKey As String
+    Dim awsSecretKey As String
     Dim finalResponse As String
     Dim statusCode As Long
+    Dim requestBody As String
 
-    ' API Information
-    apiUrl = "https://api.openai.com/v1/chat/completions"
-    apiKey = "sk-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+    ' AWS Configuration
+    region = "us-east-1" ' Change to your AWS region
+    awsAccessKey = "YOUR_AWS_ACCESS_KEY_ID"
+    awsSecretKey = "YOUR_AWS_SECRET_ACCESS_KEY"
+    modelId = "anthropic.claude-3-5-sonnet-20241022-v2:0" ' Change to your preferred model
+
+    ' Bedrock API Endpoint
+    apiUrl = "https://bedrock-runtime." & region & ".amazonaws.com/model/" & modelId & "/converse"
 
     ' Adjust prompt based on word limit
     If max_words > 0 Then
         prompt = prompt & ". Provide response in maximum " & max_words & " words"
     End If
 
+    ' Clean prompt
     prompt = Replace(prompt, Chr(34), Chr(39))
     prompt = Replace(prompt, vbLf, " ")
 
-    ' Initialize and send API request
-    Set httpRequest = CreateObject("MSXML2.XMLHTTP")
+    ' Build request body for Bedrock Converse API
+    requestBody = BuildBedrockRequestBody(prompt)
+
     On Error GoTo ErrorHandler
+
+    ' Initialize HTTP request
+    Set httpRequest = CreateObject("MSXML2.XMLHTTP")
+
+    ' Get current timestamp for AWS signing
+    Dim timestamp As String
+    timestamp = GetAWSTimestamp()
+
+    ' Sign the request using AWS Signature Version 4
+    Dim headers As Object
+    Set headers = SignAWSRequest("POST", apiUrl, requestBody, awsAccessKey, awsSecretKey, region, timestamp)
+
+    ' Send API request
     With httpRequest
         .Open "POST", apiUrl, False
         .setRequestHeader "Content-Type", "application/json"
-        .setRequestHeader "Authorization", "Bearer " & apiKey
-        .send "{""model"": ""gpt-4o"", ""messages"": [{" & _
-               """role"":""system"",""content"":""You are ExcelGPT, a powerful AI designed to assist with Excel tasks and provide accurate information within the Excel environment. Consider the user's request; they may only be looking for a one-word answer, and not an explanation or extra context. For example, they may have a list of cities and ask for the country of each city; one-word answers would be appropriate here.""}," & _
-               "{""role"":""user"",""content"":""" & prompt & """}]," & _
-               """temperature"": 0, ""top_p"": 1, ""max_tokens"": 2048}"
+        .setRequestHeader "X-Amz-Date", timestamp
+        .setRequestHeader "Authorization", headers("Authorization")
+        .send requestBody
         statusCode = .Status
         apiResponse = .responseText
     End With
@@ -39,11 +69,12 @@ Function AskAI(prompt As String, Optional max_words As Long = 0) As String
 
     ' Process API response
     If statusCode = 200 Then
-        finalResponse = ParseContent(apiResponse)
+        finalResponse = ParseBedrockContent(apiResponse)
     Else
-        finalResponse = ParseError(apiResponse)
+        finalResponse = ParseBedrockError(apiResponse)
     End If
 
+    ' Clean up response
     If max_words > 0 And Right(finalResponse, 1) = "." Then
         finalResponse = Left(finalResponse, Len(finalResponse) - 1)
     End If
@@ -56,84 +87,316 @@ ErrorHandler:
     AskAI = finalResponse
 End Function
 
-Function ParseContent(jsonData As String) As String
+' Build request body for Bedrock Converse API
+Function BuildBedrockRequestBody(prompt As String) As String
+    Dim json As String
+
+    json = "{" & _
+           """messages"": [{" & _
+           """role"": ""user""," & _
+           """content"": [{""text"": """ & prompt & """}]" & _
+           "}]," & _
+           """system"": [{""text"": ""You are ExcelGPT, a powerful AI designed to assist with Excel tasks and provide accurate information within the Excel environment. Consider the user's request; they may only be looking for a one-word answer, and not an explanation or extra context. For example, they may have a list of cities and ask for the country of each city; one-word answers would be appropriate here.""}]," & _
+           """inferenceConfig"": {" & _
+           """maxTokens"": 2048," & _
+           """temperature"": 0," & _
+           """topP"": 1" & _
+           "}" & _
+           "}"
+
+    BuildBedrockRequestBody = json
+End Function
+
+' Parse content from Bedrock response
+Function ParseBedrockContent(jsonData As String) As String
     On Error GoTo ContentErrorHandler
     Dim startPos As Long
     Dim endPos As Long
     Dim contentText As String
 
-    ' Debug: Print the jsonData to check its structure
-    Debug.Print "ParseContent jsonData: " & jsonData
+    Debug.Print "ParseBedrockContent jsonData: " & jsonData
 
-    ' Find the start position of the content field
-    startPos = InStr(jsonData, """content"": """) + Len("""content"": """)
-    Debug.Print "startPos: " & startPos
-    If startPos = Len("""content"": """) Then
-        ParseContent = "Error: Could not find start position for content."
+    ' Bedrock Converse API returns content in output.message.content[0].text
+    ' Look for "text": " pattern
+    startPos = InStr(jsonData, """text"": """)
+    If startPos = 0 Then
+        ParseBedrockContent = "Error: Could not find text field in response."
         Exit Function
     End If
 
-    ' Find the end position of the content field
+    startPos = startPos + Len("""text"": """)
+
+    ' Find the end of the text field
     endPos = InStr(startPos, jsonData, """")
-    Debug.Print "endPos: " & endPos
     If endPos <= startPos Then
-        ParseContent = "Error: Could not find end position for content."
+        ParseBedrockContent = "Error: Could not find end position for text."
         Exit Function
     End If
 
     contentText = Mid(jsonData, startPos, endPos - startPos)
     Debug.Print "contentText: " & contentText
-    contentText = Trim(Replace(contentText, "\""", Chr(34)))
+
+    ' Unescape JSON characters
+    contentText = Replace(contentText, "\""", Chr(34))
+    contentText = Replace(contentText, "\\", "\")
+    contentText = Replace(contentText, "\/", "/")
+    contentText = Trim(contentText)
 
     ' Fix for Excel formulas as response
     If Left(Trim(contentText), 1) = "=" Then
         contentText = "'" & contentText
     End If
 
-    contentText = Replace(contentText, vbCrLf, "")
-    contentText = Replace(contentText, vbLf, "")
-    contentText = Replace(contentText, vbCr, "")
+    ' Handle line breaks
     contentText = Replace(contentText, "\n", vbCrLf)
+    contentText = Replace(contentText, "\r", "")
 
-    If Right(contentText, 1) = """" Then
-        contentText = Left(contentText, Len(contentText) - 1)
-    End If
-
-    ParseContent = contentText
+    ParseBedrockContent = contentText
     Exit Function
 
 ContentErrorHandler:
-    ParseContent = "Content extraction error: " & Err.Description
+    ParseBedrockContent = "Content extraction error: " & Err.Description
 End Function
 
-Function ParseError(jsonData As String) As String
+' Parse error from Bedrock response
+Function ParseBedrockError(jsonData As String) As String
     On Error GoTo ErrorParsingError
     Dim startPos As Long
     Dim endPos As Long
     Dim errorMessage As String
 
-    ' Debug: Print the jsonData to check its structure
-    Debug.Print "ParseError jsonData: " & jsonData
+    Debug.Print "ParseBedrockError jsonData: " & jsonData
 
-    startPos = InStr(jsonData, """message"": """) + Len("""message"": """)
-    endPos = InStr(startPos, jsonData, """", startPos + 1)
-    If startPos > Len("""message"": """) And endPos > startPos Then
-        errorMessage = Mid(jsonData, startPos, endPos - startPos)
-    Else
-        startPos = InStr(jsonData, """code"": """) + Len("""code"": """)
-        endPos = InStr(startPos, jsonData, """", startPos + 1)
-        If startPos > Len("""code"": """) And endPos > startPos Then
+    ' Try to extract error message
+    startPos = InStr(jsonData, """message"": """)
+    If startPos > 0 Then
+        startPos = startPos + Len("""message"": """)
+        endPos = InStr(startPos, jsonData, """")
+        If endPos > startPos Then
             errorMessage = Mid(jsonData, startPos, endPos - startPos)
-        Else
-            errorMessage = "Unknown error"
+            ParseBedrockError = "Bedrock Error: " & errorMessage
+            Exit Function
         End If
     End If
 
-    ParseError = errorMessage
+    ' If no structured error found, return full response
+    ParseBedrockError = "API Error: " & Left(jsonData, 500)
     Exit Function
 
 ErrorParsingError:
-    ParseError = "Error extraction error: " & Err.Description
+    ParseBedrockError = "Error extraction error: " & Err.Description
 End Function
 
+' ============================================================================
+' AWS Signature Version 4 Implementation
+' ============================================================================
 
+' Get AWS formatted timestamp
+Function GetAWSTimestamp() As String
+    Dim utcNow As Date
+    utcNow = Now() ' Note: This should be UTC time
+    GetAWSTimestamp = Format(utcNow, "yyyymmdd\THHnnss\Z")
+End Function
+
+' Get AWS date string
+Function GetAWSDateStamp() As String
+    Dim utcNow As Date
+    utcNow = Now()
+    GetAWSDateStamp = Format(utcNow, "yyyymmdd")
+End Function
+
+' Sign AWS request using Signature Version 4
+Function SignAWSRequest(method As String, url As String, body As String, _
+                       accessKey As String, secretKey As String, _
+                       region As String, timestamp As String) As Object
+
+    Dim headers As Object
+    Set headers = CreateObject("Scripting.Dictionary")
+
+    ' Extract host and path from URL
+    Dim host As String
+    Dim path As String
+    Dim urlParts() As String
+
+    urlParts = Split(Replace(url, "https://", ""), "/")
+    host = urlParts(0)
+    path = "/" & Join(Filter(urlParts, host, False, vbTextCompare), "/")
+
+    ' Service name for Bedrock
+    Dim service As String
+    service = "bedrock"
+
+    ' Get date stamp
+    Dim dateStamp As String
+    dateStamp = GetAWSDateStamp()
+
+    ' Create canonical request
+    Dim canonicalUri As String
+    Dim canonicalQuerystring As String
+    Dim canonicalHeaders As String
+    Dim signedHeaders As String
+    Dim payloadHash As String
+    Dim canonicalRequest As String
+
+    canonicalUri = path
+    canonicalQuerystring = ""
+    canonicalHeaders = "content-type:application/json" & vbLf & _
+                      "host:" & host & vbLf & _
+                      "x-amz-date:" & timestamp & vbLf
+    signedHeaders = "content-type;host;x-amz-date"
+    payloadHash = LCase(SHA256Hash(body))
+
+    canonicalRequest = method & vbLf & _
+                      canonicalUri & vbLf & _
+                      canonicalQuerystring & vbLf & _
+                      canonicalHeaders & vbLf & _
+                      signedHeaders & vbLf & _
+                      payloadHash
+
+    Debug.Print "Canonical Request: " & canonicalRequest
+
+    ' Create string to sign
+    Dim algorithm As String
+    Dim credentialScope As String
+    Dim stringToSign As String
+
+    algorithm = "AWS4-HMAC-SHA256"
+    credentialScope = dateStamp & "/" & region & "/" & service & "/aws4_request"
+    stringToSign = algorithm & vbLf & _
+                  timestamp & vbLf & _
+                  credentialScope & vbLf & _
+                  LCase(SHA256Hash(canonicalRequest))
+
+    Debug.Print "String to Sign: " & stringToSign
+
+    ' Calculate signature
+    Dim signature As String
+    signature = CalculateAWSSignature(secretKey, dateStamp, region, service, stringToSign)
+
+    ' Build authorization header
+    Dim authorizationHeader As String
+    authorizationHeader = algorithm & " " & _
+                         "Credential=" & accessKey & "/" & credentialScope & ", " & _
+                         "SignedHeaders=" & signedHeaders & ", " & _
+                         "Signature=" & signature
+
+    headers.Add "Authorization", authorizationHeader
+
+    Set SignAWSRequest = headers
+End Function
+
+' Calculate AWS Signature
+Function CalculateAWSSignature(secretKey As String, dateStamp As String, _
+                              region As String, service As String, _
+                              stringToSign As String) As String
+
+    Dim kDate As String
+    Dim kRegion As String
+    Dim kService As String
+    Dim kSigning As String
+
+    kDate = HMACSHA256("AWS4" & secretKey, dateStamp)
+    kRegion = HMACSHA256(kDate, region)
+    kService = HMACSHA256(kRegion, service)
+    kSigning = HMACSHA256(kService, "aws4_request")
+
+    CalculateAWSSignature = LCase(BytesToHex(HMACSHA256Bytes(kSigning, stringToSign)))
+End Function
+
+' ============================================================================
+' Cryptographic Helper Functions
+' Note: VBA doesn't have native SHA256/HMAC support
+' These functions require additional COM objects or .NET integration
+' ============================================================================
+
+' SHA256 Hash function
+Function SHA256Hash(text As String) As String
+    ' This requires System.Security.Cryptography or a COM object
+    ' For simplicity, using .NET Framework via late binding
+    On Error GoTo SHA256Error
+
+    Dim objSHA256 As Object
+    Dim objEnc As Object
+    Dim bytes() As Byte
+    Dim hash() As Byte
+
+    Set objSHA256 = CreateObject("System.Security.Cryptography.SHA256Managed")
+    Set objEnc = CreateObject("System.Text.UTF8Encoding")
+
+    bytes = objEnc.GetBytes_4(text)
+    hash = objSHA256.ComputeHash_2((bytes))
+
+    SHA256Hash = BytesToHex(hash)
+    Exit Function
+
+SHA256Error:
+    SHA256Hash = "ERROR_COMPUTING_HASH"
+End Function
+
+' HMAC-SHA256 function (returns hex string)
+Function HMACSHA256(key As String, message As String) As String
+    On Error GoTo HMACError
+
+    Dim hmac As Object
+    Dim enc As Object
+    Dim keyBytes() As Byte
+    Dim messageBytes() As Byte
+    Dim hashBytes() As Byte
+
+    Set hmac = CreateObject("System.Security.Cryptography.HMACSHA256")
+    Set enc = CreateObject("System.Text.UTF8Encoding")
+
+    keyBytes = enc.GetBytes_4(key)
+    messageBytes = enc.GetBytes_4(message)
+
+    hmac.key = keyBytes
+    hashBytes = hmac.ComputeHash_2((messageBytes))
+
+    HMACSHA256 = BytesToHex(hashBytes)
+    Exit Function
+
+HMACError:
+    HMACSHA256 = "ERROR_COMPUTING_HMAC"
+End Function
+
+' HMAC-SHA256 function (returns bytes for chaining)
+Function HMACSHA256Bytes(key As Variant, message As String) As Byte()
+    On Error GoTo HMACBytesError
+
+    Dim hmac As Object
+    Dim enc As Object
+    Dim keyBytes() As Byte
+    Dim messageBytes() As Byte
+
+    Set hmac = CreateObject("System.Security.Cryptography.HMACSHA256")
+    Set enc = CreateObject("System.Text.UTF8Encoding")
+
+    ' Handle key as string or byte array
+    If VarType(key) = vbString Then
+        keyBytes = enc.GetBytes_4(CStr(key))
+    Else
+        keyBytes = key
+    End If
+
+    messageBytes = enc.GetBytes_4(message)
+
+    hmac.key = keyBytes
+    HMACSHA256Bytes = hmac.ComputeHash_2((messageBytes))
+    Exit Function
+
+HMACBytesError:
+    HMACSHA256Bytes = Array()
+End Function
+
+' Convert byte array to hex string
+Function BytesToHex(bytes() As Byte) As String
+    Dim i As Long
+    Dim result As String
+    result = ""
+
+    For i = LBound(bytes) To UBound(bytes)
+        result = result & Right("0" & Hex(bytes(i)), 2)
+    Next i
+
+    BytesToHex = result
+End Function
